@@ -1,1 +1,15 @@
 D:\TheInnovationStory_Akhil\OneDrive - Edunnovate Technologies Private Limited\AFE\2025-26\Sambhav_2025\AI Projects\Namaste\Namaste_3DPrints.3mf
+D:\TheInnovationStory_Akhil\OneDrive - Edunnovate Technologies Private Limited\AFE\2025-26\Sambhav_2025\AI Projects\Namaste\gates.mp4
+# Ignore Python virtual environment
+venv311/
+venv/
+.env/
+
+# Ignore build / cache
+__pycache__/
+*.pyc
+
+# Ignore heavy ML/model and binary files
+Namaste/pose_iter_440000.caffemodel
+*.pyd
+*.dll

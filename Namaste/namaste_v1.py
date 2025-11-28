@@ -6,71 +6,246 @@ import cv2
 import mediapipe as mp
 import serial
 
-from PyQt5.QtWidgets import (
-    QApplication,
-    QMainWindow,
-    QWidget,
-    QHBoxLayout,
-    QVBoxLayout,
-    QLabel,
-    QProgressBar,
-    QPushButton,
-    QStackedWidget,
-)
-from PyQt5.QtGui import QPixmap, QFont
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QUrl
-from PyQt5.QtMultimedia import QMediaPlayer, QMediaContent
-from PyQt5.QtMultimediaWidgets import QVideoWidget
-
-# ---------------- Configuration ---------------- #
-
-SERIAL_PORT = "COM5"         # 👉 Change this to your Arduino port
-SERIAL_BAUDRATE = 9600
-SERIAL_TIMEOUT = 1
-
-CAMERA_INDEX = 0              # Default webcam
-POSE_THRESHOLD = 0.5
-REQUIRED_HOLD_TIME = 3.0      # Seconds of stable pose
-COUNTDOWN_DURATION_MS = 3000  # Progress bar duration once pose is stable
-COUNTDOWN_STEP_MS = 30
-
-LEFT_IMAGE_PATH = "namaste1.png"
-RIGHT_IMAGE_PATH = "namaste2.png"
-VIDEO_PATH = "gates.mp4"
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QImage, QPixmap
+from PyQt5.QtWidgets import QApplication, QMainWindow, QLabel, QWidget, QVBoxLayout
 
 
-class PoseDetectionThread(QThread):
+# ----------------- CONFIG -----------------
+VIDEO_DEVICE_INDEX = 1            # your camera index
+SERIAL_PORT = "COM5"              # <-- change to your Arduino port
+BAUD_RATE = 115200
+
+NAMASTE_THRESHOLD = 0.7           # can calibrate with 'C'
+REQUIRED_HOLD_TIME = 2.0          # seconds to hold Namaste
+EFFECT_DURATION = 10.0            # seconds of servo=90 + rainbow LEDs
+
+
+# ----------------- SERIAL HELPER API -----------------
+def open_serial():
+    try:
+        ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=0.1)
+        time.sleep(2.0)  # Arduino auto-reset
+        print(f"[INFO] Serial connected on {SERIAL_PORT} at {BAUD_RATE}")
+        return ser
+    except Exception as e:
+        print(f"[WARN] Could not open serial port {SERIAL_PORT}: {e}")
+        print("[WARN] Running in 'no hardware' mode (no servo / LEDs).")
+        return None
+
+
+def send_line(ser, text: str):
+    if ser is None:
+        print(f"[SIM] Would send: {text}")
+        return
+    try:
+        ser.write((text + "\n").encode("utf-8"))
+        ser.flush()
+        print(f"[SERIAL] Sent: {text}")
+    except Exception as e:
+        print(f"[ERROR] Failed to send '{text}': {e}")
+
+
+def set_servo_angle(ser, angle: int):
+    send_line(ser, f"SERVO:{angle}")
+
+
+def leds_red(ser):
+    send_line(ser, "LED:RED")
+
+
+def leds_off(ser):
+    send_line(ser, "LED:OFF")
+
+
+def leds_rainbow_on(ser):
+    send_line(ser, "LED:RAINBOW_ON")
+
+
+def leds_rainbow_off(ser):
+    send_line(ser, "LED:RAINBOW_OFF")
+
+
+def poll_serial(ser):
+    if ser is None:
+        return
+    try:
+        while ser.in_waiting:
+            line = ser.readline().decode("utf-8", errors="ignore").strip()
+            if line:
+                print(f"[ARDUINO] {line}")
+    except Exception as e:
+        print(f"[WARN] Error reading serial: {e}")
+
+
+# ----------------- POSE HELPERS -----------------
+def landmark_distance(p1, p2):
+    return math.sqrt((p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2)
+
+
+def compute_namaste_confidence(landmarks, pose_module):
     """
-    Background thread:
-      - Reads frames from camera
-      - Runs MediaPipe Pose
-      - Computes 'Namaste' confidence
-      - Sends serial command to Arduino when pose is held long enough
+    ratio = wrist_dist / shoulder_dist
+    cap ratio at 1.5
+    confidence = (1.5 - ratio) / 1.5 -> [0,1]
     """
+    lm = landmarks
+    idx = pose_module.PoseLandmark
 
-    confidence_update = pyqtSignal(float)
-    pose_detected = pyqtSignal()
+    left_wrist = lm[idx.LEFT_WRIST.value]
+    right_wrist = lm[idx.RIGHT_WRIST.value]
+    left_shoulder = lm[idx.LEFT_SHOULDER.value]
+    right_shoulder = lm[idx.RIGHT_SHOULDER.value]
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    wrist_dist = landmark_distance(left_wrist, right_wrist)
+    shoulder_dist = landmark_distance(left_shoulder, right_shoulder)
 
-        # ---------- Serial (Arduino) ----------
-        try:
-            self.ser = serial.Serial(
-                SERIAL_PORT,
-                SERIAL_BAUDRATE,
-                timeout=SERIAL_TIMEOUT,
-            )
-            print(f"[INFO] Connected to Arduino on {SERIAL_PORT}")
-        except Exception as e:
-            self.ser = None
-            print("[WARN] Could not connect to Arduino. Continuing without serial.")
-            print("       Error:", e)
+    if shoulder_dist == 0:
+        return 0.0
 
-        # ---------- MediaPipe Pose ----------
+    ratio = wrist_dist / shoulder_dist
+    ratio = min(ratio, 1.5)
+
+    conf = (1.5 - ratio) / 1.5
+    conf = max(0.0, min(1.0, conf))
+    return conf
+
+
+def draw_namaste_overlay(frame, landmarks, pose_module):
+    """
+    Draw:
+      - Shoulder line
+      - Target wrist positions (yellow circles)
+    """
+    h, w, _ = frame.shape
+    lm = landmarks
+    idx = pose_module.PoseLandmark
+
+    left_shoulder = lm[idx.LEFT_SHOULDER.value]
+    right_shoulder = lm[idx.RIGHT_SHOULDER.value]
+
+    ls_px = (int(left_shoulder.x * w), int(left_shoulder.y * h))
+    rs_px = (int(right_shoulder.x * w), int(right_shoulder.y * h))
+
+    # Shoulder line
+    cv2.line(frame, ls_px, rs_px, (0, 255, 255), 2)
+
+    mid_x = (ls_px[0] + rs_px[0]) // 2
+    mid_y = (ls_px[1] + rs_px[1]) // 2
+    shoulder_width = math.dist(ls_px, rs_px)
+
+    offset_y = int(0.3 * shoulder_width)
+    offset_x = int(0.15 * shoulder_width)
+
+    left_target = (mid_x - offset_x, mid_y + offset_y)
+    right_target = (mid_x + offset_x, mid_y + offset_y)
+
+    cv2.circle(frame, left_target, 10, (0, 255, 255), 2)
+    cv2.circle(frame, right_target, 10, (0, 255, 255), 2)
+
+    cv2.putText(
+        frame,
+        "Place hands on yellow circles (press 'C' to calibrate)",
+        (10, h - 20),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (0, 255, 255),
+        2,
+    )
+
+
+def draw_hold_progress(frame, progress, pose_triggered, hardware_busy, effect_time_left):
+    """
+    Draw progress bar + hardware status + remaining effect time (if busy).
+    """
+    h, w, _ = frame.shape
+
+    bar_height = 20
+    bar_margin = 20
+
+    # Background bar
+    cv2.rectangle(
+        frame,
+        (bar_margin, h - bar_margin - bar_height),
+        (w - bar_margin, h - bar_margin),
+        (50, 50, 50),
+        -1,
+    )
+
+    filled_width = int((w - 2 * bar_margin) * progress)
+    color = (0, 255, 0) if pose_triggered or progress >= 0.99 else (255, 0, 0)
+
+    cv2.rectangle(
+        frame,
+        (bar_margin, h - bar_margin - bar_height),
+        (bar_margin + filled_width, h - bar_margin),
+        color,
+        -1,
+    )
+
+    text = f"Hold Namaste: {progress * REQUIRED_HOLD_TIME:.1f}/{REQUIRED_HOLD_TIME:.1f}s"
+    cv2.putText(
+        frame,
+        text,
+        (bar_margin, h - bar_margin - bar_height - 10),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (255, 255, 255),
+        2,
+    )
+
+    # Hardware status
+    if hardware_busy:
+        status_text = f"HARDWARE: BUSY ({effect_time_left:.1f}s left)"
+        status_color = (0, 165, 255)
+    else:
+        status_text = "HARDWARE: READY"
+        status_color = (0, 255, 0)
+
+    cv2.putText(
+        frame,
+        status_text,
+        (bar_margin, 60),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        status_color,
+        2,
+    )
+
+
+# ----------------- PYQT WINDOW -----------------
+class NamasteKiosk(QMainWindow):
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle("Namaste Kiosk")
+        self.setWindowFlag(Qt.FramelessWindowHint)   # borderless
+        self.showFullScreen()
+        # Optionally hide cursor:
+        # self.setCursor(Qt.BlankCursor)
+
+        # --- Central UI: just a big label for video ---
+        central = QWidget(self)
+        layout = QVBoxLayout(central)
+        self.video_label = QLabel("Starting camera...", self)
+        self.video_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.video_label)
+        self.setCentralWidget(central)
+
+        # --- State variables ---
+        self.serial = open_serial()
+        self.cap = cv2.VideoCapture(VIDEO_DEVICE_INDEX)
+        if not self.cap.isOpened():
+            self.video_label.setText(f"ERROR: Cannot open camera {VIDEO_DEVICE_INDEX}")
+            print(f"[ERROR] Cannot open camera index {VIDEO_DEVICE_INDEX}")
+
+        # Ensure default hardware state
+        set_servo_angle(self.serial, 0)
+        leds_red(self.serial)
+
+        # MediaPipe Pose
         self.mp_drawing = mp.solutions.drawing_utils
         self.mp_pose = mp.solutions.pose
-
         self.pose = self.mp_pose.Pose(
             static_image_mode=False,
             model_complexity=1,
@@ -79,362 +254,198 @@ class PoseDetectionThread(QThread):
             min_tracking_confidence=0.5,
         )
 
-        # ---------- Camera ----------
-        self.cap = cv2.VideoCapture(CAMERA_INDEX)
-        if not self.cap.isOpened():
-            print("[ERROR] Could not open camera. Check CAMERA_INDEX.")
+        # Namaste detection state
+        self.namaste_threshold = NAMASTE_THRESHOLD
+        self.hold_start_time = None
+        self.pose_triggered = False
+
+        # Effect state (fully controlled in Python)
+        self.hardware_busy = False
+        self.effect_start_time = None
+
+        # Main timer to update frames (30–33 fps)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update_frame)
+        self.timer.start(30)
+
+        print("Kiosk controls: 'Esc' or 'Q' to quit, 'C' to calibrate threshold.")
+
+    # --------- Key handling (Quit / Calibrate) ---------
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Escape, Qt.Key_Q):
+            self.close()
+        elif event.key() == Qt.Key_C:
+            # We'll handle calibration in update_frame using last confidence value
+            # Just set a flag here if needed
+            self._calibrate_requested = True
         else:
-            print("[INFO] Camera opened successfully.")
+            super().keyPressEvent(event)
 
-        self.THRESHOLD = POSE_THRESHOLD
-        self.REQUIRED_HOLD_TIME = REQUIRED_HOLD_TIME
+    # We'll store last confidence and landmarks to support 'C' calibration
+    _last_confidence = 0.0
+    _last_has_pose = False
+    _calibrate_requested = False
 
-        self.pose_hold_start = None
-        self.led_on = False
-        self.running = True
+    # --------- Main loop body (runs every ~30 ms) ---------
+    def update_frame(self):
+        # Poll any Arduino messages
+        poll_serial(self.serial)
 
-    # ---------- Helper methods ----------
+        if not self.cap.isOpened():
+            return
 
-    @staticmethod
-    def distance_2d(point1, point2):
-        return math.sqrt((point1.x - point2.x) ** 2 + (point1.y - point2.y) ** 2)
+        ret, frame = self.cap.read()
+        if not ret:
+            return
 
-    def compute_namaste_confidence(self, landmarks):
-        """
-        Simple 'Namaste' heuristic:
-        - Compute distance between wrists
-        - Normalise by shoulder width
-        - Invert so that smaller wrist distance => higher confidence
-        """
-        left_wrist = landmarks[self.mp_pose.PoseLandmark.LEFT_WRIST.value]
-        right_wrist = landmarks[self.mp_pose.PoseLandmark.RIGHT_WRIST.value]
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = self.pose.process(frame_rgb)
 
-        left_shoulder = landmarks[self.mp_pose.PoseLandmark.LEFT_SHOULDER.value]
-        right_shoulder = landmarks[self.mp_pose.PoseLandmark.RIGHT_SHOULDER.value]
+        namaste_conf = 0.0
+        progress = 0.0
 
-        dist_wrists = self.distance_2d(left_wrist, right_wrist)
-        dist_shoulders = self.distance_2d(left_shoulder, right_shoulder)
+        now = time.monotonic()
 
-        if dist_shoulders == 0:
-            return 0.0
+        # Manage effect timing (servo=90 & rainbow) in Python
+        effect_time_left = 0.0
+        if self.hardware_busy and self.effect_start_time is not None:
+            elapsed_effect = now - self.effect_start_time
+            effect_time_left = max(0.0, EFFECT_DURATION - elapsed_effect)
+            if elapsed_effect >= EFFECT_DURATION:
+                print("[INFO] Effect duration finished. Resetting servo & LEDs.")
+                set_servo_angle(self.serial, 0)
+                leds_rainbow_off(self.serial)   # sets red in Arduino driver
+                self.hardware_busy = False
+                self.effect_start_time = None
 
-        raw_conf = 1.0 - (dist_wrists / dist_shoulders)
-        # Clamp to [0, 1]
-        return max(0.0, min(1.0, raw_conf))
+        if results.pose_landmarks:
+            # Draw pose skeleton
+            self.mp_drawing.draw_landmarks(
+                frame,
+                results.pose_landmarks,
+                self.mp_pose.POSE_CONNECTIONS,
+                self.mp_drawing.DrawingSpec(
+                    color=(0, 255, 0), thickness=2, circle_radius=3
+                ),
+                self.mp_drawing.DrawingSpec(
+                    color=(0, 0, 255), thickness=2, circle_radius=2
+                ),
+            )
 
-    # ---------- Main thread loop ----------
+            # Compute confidence
+            namaste_conf = compute_namaste_confidence(
+                results.pose_landmarks.landmark, self.mp_pose
+            )
 
-    def run(self):
-        while self.running:
-            ret, frame = self.cap.read()
-            if not ret:
-                # Small sleep to avoid busy loop if camera fails
-                time.sleep(0.01)
-                continue
+            draw_namaste_overlay(frame, results.pose_landmarks.landmark, self.mp_pose)
 
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = self.pose.process(frame_rgb)
+            # Only accumulate if hardware is ready
+            if not self.hardware_busy:
+                if namaste_conf >= self.namaste_threshold:
+                    if self.hold_start_time is None:
+                        self.hold_start_time = now
+                        self.pose_triggered = False
 
-            if results.pose_landmarks and results.pose_landmarks.landmark:
-                landmarks = results.pose_landmarks.landmark
-                confidence = self.compute_namaste_confidence(landmarks)
+                    elapsed_hold = now - self.hold_start_time
+                    progress = min(1.0, elapsed_hold / REQUIRED_HOLD_TIME)
 
-                # Small boost if already above threshold
-                if confidence > self.THRESHOLD:
-                    confidence += 0.2
-                confidence = min(confidence, 1.0)
-
-                # Emit to UI
-                self.confidence_update.emit(confidence)
-
-                # Track pose hold time
-                if confidence > self.THRESHOLD:
-                    if self.pose_hold_start is None:
-                        self.pose_hold_start = time.time()
+                    if (elapsed_hold >= REQUIRED_HOLD_TIME) and not self.pose_triggered:
+                        self.pose_triggered = True
+                        self.hardware_busy = True
+                        self.effect_start_time = now
+                        print(">>> Namaste pose detected (starting effect)")
+                        # Start effect: servo at 90, rainbow LEDs on
+                        set_servo_angle(self.serial, 90)
+                        leds_rainbow_on(self.serial)
                 else:
-                    self.pose_hold_start = None
-
-                # Trigger once pose is held long enough
-                if self.pose_hold_start is not None and not self.led_on:
-                    hold_duration = time.time() - self.pose_hold_start
-                    if hold_duration >= self.REQUIRED_HOLD_TIME:
-                        print("[INFO] Namaste pose held long enough, triggering actions")
-                        if self.ser:
-                            try:
-                                self.ser.write(b"1")
-                            except Exception as e:
-                                print("[WARN] Failed to write to Arduino:", e)
-                        self.led_on = True
-                        self.pose_detected.emit()
+                    self.hold_start_time = None
+                    progress = 0.0
+                    self.pose_triggered = False
             else:
-                self.confidence_update.emit(0.0)
+                self.hold_start_time = None
+                progress = 0.0
+                self.pose_triggered = False
 
-            # Very small wait to keep UI responsive
-            cv2.waitKey(1)
+            self._last_has_pose = True
+            self._last_confidence = namaste_conf
+        else:
+            self.hold_start_time = None
+            progress = 0.0
+            self.pose_triggered = False
+            self._last_has_pose = False
 
-        # Cleanup
+        # Handle calibration request if 'C' was pressed
+        if self._calibrate_requested:
+            self._calibrate_requested = False
+            if self._last_has_pose:
+                new_thr = max(0.1, min(0.95, self._last_confidence - 0.1))
+                print(
+                    f"[CALIB] Current conf={self._last_confidence:.2f}, "
+                    f"setting threshold to {new_thr:.2f}"
+                )
+                self.namaste_threshold = new_thr
+            else:
+                print("[CALIB] No pose detected; calibration skipped.")
+
+        # Draw confidence text
+        cv2.putText(
+            frame,
+            f"Conf: {namaste_conf:.2f}  Thr: {self.namaste_threshold:.2f}",
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 0, 255),
+            2,
+        )
+
+        # Draw hold progress + hardware status
+        draw_hold_progress(
+            frame, progress, self.pose_triggered, self.hardware_busy, effect_time_left
+        )
+
+        # Pose trigger text
+        if self.pose_triggered:
+            cv2.putText(
+                frame,
+                "Namaste detected! Effect started.",
+                (10, 90),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 255, 0),
+                3,
+            )
+
+        # Convert frame (BGR) -> RGB -> QImage -> QLabel
+        frame_rgb_display = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        h, w, ch = frame_rgb_display.shape
+        bytes_per_line = ch * w
+        qimg = QImage(
+            frame_rgb_display.data, w, h, bytes_per_line, QImage.Format_RGB888
+        )
+        self.video_label.setPixmap(QPixmap.fromImage(qimg))
+
+    # --------- Clean up on close ---------
+    def closeEvent(self, event):
+        print("[INFO] Shutting down kiosk...")
+        if self.serial is not None:
+            leds_off(self.serial)
+            set_servo_angle(self.serial, 0)
+            self.serial.close()
+            print("[INFO] Serial closed.")
         if self.cap.isOpened():
             self.cap.release()
         self.pose.close()
-        if self.ser:
-            try:
-                self.ser.close()
-            except Exception:
-                pass
-
-    def stop(self):
-        self.running = False
-        self.quit()
-        self.wait()
-
-
-class NamasteUI(QMainWindow):
-    """
-    Full-screen PyQt5 UI:
-
-      Page 1: Instructions + images + confidence + progress bar
-      Page 2: Plays a video once pose & countdown are complete
-    """
-
-    def __init__(self):
-        super().__init__()
-
-        self.setWindowTitle("Namaste Pose Detection")
-        self.showFullScreen()
-
-        self.current_confidence = 0.0
-
-        self.stacked_widget = QStackedWidget()
-        self.setCentralWidget(self.stacked_widget)
-
-        # ---------- Detection Page ----------
-        self.detection_page = QWidget()
-        detection_layout = QVBoxLayout()
-        detection_layout.setContentsMargins(40, 40, 40, 40)
-        detection_layout.setSpacing(20)
-        self.detection_page.setLayout(detection_layout)
-
-        # Instruction label
-        self.instruction_label = QLabel("Do Namaste pose for 3 seconds")
-        font_instr = QFont()
-        font_instr.setPointSize(24)
-        font_instr.setBold(True)
-        self.instruction_label.setFont(font_instr)
-        self.instruction_label.setAlignment(Qt.AlignCenter)
-        detection_layout.addWidget(self.instruction_label)
-
-        # Middle section with left image, center controls, right image
-        middle_layout = QHBoxLayout()
-        middle_layout.setSpacing(40)
-        detection_layout.addLayout(middle_layout)
-
-        # Left image
-        left_layout = QVBoxLayout()
-        left_layout.setAlignment(Qt.AlignVCenter)
-        self.image_label_left = QLabel()
-        left_pixmap = QPixmap(LEFT_IMAGE_PATH)
-        if not left_pixmap.isNull():
-            self.image_label_left.setPixmap(
-                left_pixmap.scaled(
-                    800,
-                    800,
-                    Qt.KeepAspectRatio,
-                    Qt.SmoothTransformation,
-                )
-            )
-        self.image_label_left.setAlignment(Qt.AlignCenter)
-        left_layout.addWidget(self.image_label_left)
-        middle_layout.addLayout(left_layout, 1)
-
-        # Center controls
-        center_layout = QVBoxLayout()
-        center_layout.setAlignment(Qt.AlignCenter)
-        center_layout.addSpacing(300)
-
-        self.start_button = QPushButton("Start")
-        self.start_button.setFixedSize(250, 60)
-        font_button = QFont("Arial", 16, QFont.Bold)
-        self.start_button.setFont(font_button)
-        self.start_button.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #4CAF50;
-                color: white;
-                border: none;
-                border-radius: 30px;
-                padding: 10px 20px;
-            }
-            QPushButton:hover {
-                background-color: #45a049;
-            }
-            QPushButton:pressed {
-                background-color: #388e3c;
-            }
-        """
-        )
-        self.start_button.clicked.connect(self.start_countdown)
-        center_layout.addWidget(self.start_button)
-
-        center_layout.addSpacing(300)
-
-        self.confidence_label = QLabel("Confidence: 0.00")
-        font_conf = QFont()
-        font_conf.setPointSize(14)
-        self.confidence_label.setFont(font_conf)
-        self.confidence_label.setAlignment(Qt.AlignCenter)
-        center_layout.addWidget(self.confidence_label)
-
-        middle_layout.addLayout(center_layout, 1)
-
-        # Right image
-        right_layout = QVBoxLayout()
-        right_layout.setAlignment(Qt.AlignVCenter)
-        self.image_label_right = QLabel()
-        right_pixmap = QPixmap(RIGHT_IMAGE_PATH)
-        if not right_pixmap.isNull():
-            self.image_label_right.setPixmap(
-                right_pixmap.scaled(
-                    800,
-                    800,
-                    Qt.KeepAspectRatio,
-                    Qt.SmoothTransformation,
-                )
-            )
-        self.image_label_right.setAlignment(Qt.AlignCenter)
-        right_layout.addWidget(self.image_label_right)
-        middle_layout.addLayout(right_layout, 1)
-
-        # Progress bar (pose countdown)
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(True)
-        self.progress_bar.setFixedHeight(30)
-        self.progress_bar.setStyleSheet(
-            """
-            QProgressBar {
-                border: 2px solid #2196F3;
-                border-radius: 5px;
-                text-align: center;
-                background-color: #E3F2FD;
-            }
-            QProgressBar::chunk {
-                background-color: #64B5F6;
-                width: 20px;
-            }
-        """
-        )
-        detection_layout.addWidget(self.progress_bar)
-
-        self.stacked_widget.addWidget(self.detection_page)
-
-        # ---------- Video Page ----------
-        self.video_page = QWidget()
-        video_layout = QVBoxLayout()
-        video_layout.setContentsMargins(0, 0, 0, 0)
-        video_layout.setSpacing(0)
-        self.video_page.setLayout(video_layout)
-
-        self.video_widget = QVideoWidget()
-        video_layout.addWidget(self.video_widget)
-
-        self.media_player = QMediaPlayer(None, QMediaPlayer.VideoSurface)
-        self.media_player.setVideoOutput(self.video_widget)
-        self.media_player.setMedia(QMediaContent(QUrl.fromLocalFile(VIDEO_PATH)))
-        self.media_player.error.connect(self.handle_error)
-        self.media_player.mediaStatusChanged.connect(self.handle_media_status)
-
-        self.stacked_widget.addWidget(self.video_page)
-
-        # ---------- Timers & Threads ----------
-        self.countdown_timer = QTimer()
-        self.countdown_timer.timeout.connect(self.update_countdown)
-        self.countdown_duration = COUNTDOWN_DURATION_MS
-        self.countdown_step = COUNTDOWN_STEP_MS
-        self.progress_value = 0
-
-        self.pose_thread = PoseDetectionThread()
-        self.pose_thread.confidence_update.connect(self.update_confidence)
-        self.pose_thread.pose_detected.connect(self.handle_pose_detected)
-        self.pose_thread.start()
-
-        self.show()
-
-    # ---------- Pose / countdown handling ----------
-
-    def start_countdown(self):
-        if self.countdown_timer.isActive():
-            return
-        self.progress_bar.setValue(0)
-        self.progress_value = 0
-        self.countdown_timer.start(self.countdown_step)
-
-    def update_countdown(self):
-        # Require strong confidence to keep counting
-        if self.current_confidence < 0.8:
-            self.progress_value = 0
-            self.progress_bar.setValue(0)
-            return
-
-        step_percent = (self.countdown_step / self.countdown_duration) * 100
-        self.progress_value += step_percent
-
-        if self.progress_value >= 100:
-            self.progress_bar.setValue(100)
-            self.countdown_timer.stop()
-            print("[INFO] Countdown complete, switching to video playback")
-            self.play_video()
-        else:
-            self.progress_bar.setValue(int(self.progress_value))
-
-    def update_confidence(self, value: float):
-        self.current_confidence = value
-        self.confidence_label.setText(f"Confidence: {value:.2f}")
-
-    def handle_pose_detected(self):
-        print("[INFO] Pose detected, starting countdown")
-        self.start_countdown()
-
-    # ---------- Video handling ----------
-
-    def play_video(self):
-        # Ensure Arduino output is ON when video starts
-        if self.pose_thread.ser:
-            try:
-                self.pose_thread.ser.write(b"1")
-            except Exception as e:
-                print("[WARN] Failed to write to Arduino:", e)
-        self.stacked_widget.setCurrentWidget(self.video_page)
-        self.media_player.play()
-
-    def handle_media_status(self, status):
-        if status == QMediaPlayer.EndOfMedia:
-            print("[INFO] Video playback finished")
-            self.media_player.stop()
-            self.progress_value = 0
-            self.progress_bar.setValue(0)
-
-            # Turn OFF Arduino output
-            if self.pose_thread.ser:
-                try:
-                    self.pose_thread.ser.write(b"0")
-                except Exception as e:
-                    print("[WARN] Failed to write to Arduino:", e)
-
-            self.stacked_widget.setCurrentWidget(self.detection_page)
-
-    def handle_error(self, error):
-        print("[ERROR] Media player error:", self.media_player.errorString())
-
-    # ---------- Qt overrides ----------
-
-    def closeEvent(self, event):
-        # stop background thread cleanly
-        self.pose_thread.stop()
+        cv2.destroyAllWindows()
         event.accept()
 
 
-if __name__ == "__main__":
+# ----------------- MAIN ENTRY -----------------
+def main():
     app = QApplication(sys.argv)
-    window = NamasteUI()
+    window = NamasteKiosk()
+    window.show()  # already fullscreen
     sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
